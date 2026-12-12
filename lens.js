@@ -56,6 +56,27 @@
     }
   }
 
+  function isLoopback(host) {
+    const h = String(host).toLowerCase();
+    return (
+      h === 'localhost' || h === '::1' || h === '[::1]' || /^127\./.test(h)
+    );
+  }
+
+  // JSON.stringify that never throws on circular refs or BigInt.
+  function safeStringify(value) {
+    const stack = [];
+    return JSON.stringify(value, function (_key, val) {
+      if (typeof val === 'bigint') return val.toString();
+      if (val !== null && typeof val === 'object') {
+        while (stack.length && stack[stack.length - 1] !== this) stack.pop();
+        if (stack.includes(val)) return '[Circular]';
+        stack.push(val);
+      }
+      return val;
+    });
+  }
+
   function uuid() {
     if (typeof crypto !== 'undefined' && crypto.randomUUID) {
       return crypto.randomUUID();
@@ -162,44 +183,48 @@
   }
 
   function transmit(payload) {
-    payload.time = payload.time || Date.now();
-    payload.meta = { client: 'js', version: '1.2.0' };
+    try {
+      payload.time = payload.time || Date.now();
+      payload.meta = { client: 'js', version: '1.2.1' };
 
-    // Cloud ingest key (env LENS_PROJECT_KEY or lens.setKey); links events to a project.
-    const key = resolveKey();
-    if (key) payload.key = key;
+      // Cloud ingest key (env LENS_PROJECT_KEY or lens.setKey); links events to a project.
+      const key = resolveKey();
 
-    const t = payload.type || 'log';
-    if (t !== 'clear' && t !== 'pause') {
-      const ctx = systemContext();
-      if (ctx && Object.keys(ctx).length) payload.context = ctx;
-    }
+      const t = payload.type || 'log';
+      if (t !== 'clear' && t !== 'pause') {
+        const ctx = systemContext();
+        if (ctx && Object.keys(ctx).length) payload.context = ctx;
+      }
 
-    const body = JSON.stringify(payload);
+      // Channel 1: local Lens desktop app (env LENS_LOCAL, default on).
+      // The local channel is plain HTTP, so the key only goes along on loopback.
+      if (localEnabled()) {
+        const local =
+          key && isLoopback(CONFIG.host) ? { ...payload, key } : payload;
+        post(
+          `http://${CONFIG.host}:${CONFIG.port}`,
+          { 'Content-Type': 'application/json' },
+          safeStringify(local)
+        );
+      }
 
-    // Channel 1: local Lens desktop app (env LENS_LOCAL, default on).
-    if (localEnabled()) {
-      post(
-        `http://${CONFIG.host}:${CONFIG.port}`,
-        { 'Content-Type': 'application/json' },
-        body
-      );
-    }
-
-    // Channel 2: Lens Cloud (env LENS_CLOUD, default on; needs a project key).
-    if (cloudEnabled() && key && t !== 'clear' && t !== 'pause') {
-      post(
-        resolveCloudUrl() + '/api/ingest',
-        { 'Content-Type': 'application/json', 'x-lens-key': key },
-        body
-      );
+      // Channel 2: Lens Cloud (env LENS_CLOUD, default on; needs a project key).
+      if (cloudEnabled() && key && t !== 'clear' && t !== 'pause') {
+        post(
+          resolveCloudUrl() + '/api/ingest',
+          { 'Content-Type': 'application/json', 'x-lens-key': key },
+          safeStringify({ ...payload, key })
+        );
+      }
+    } catch {
+      // Debugging must never break the app.
     }
   }
 
   class Lens {
     constructor(values) {
       this.id = uuid();
-      this.values = values;
+      this._values = values;
       this._label = null;
       this._color = null;
       this.origin = resolveOrigin();
@@ -236,7 +261,7 @@
     }
 
     values(...values) {
-      this.values = values;
+      this._values = values;
       return this._send();
     }
 
@@ -247,7 +272,7 @@
         label: this._label,
         color: this._color,
         origin: this.origin,
-        values: this.values
+        values: this._values
       });
       return this;
     }
